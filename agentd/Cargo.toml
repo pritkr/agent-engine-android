@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-core",
+    "crates/tools-git",
+    "crates/tools-search",
+    "crates/tools-shell",
+    "crates/harness-acp",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+strip = true
+panic = "abort"

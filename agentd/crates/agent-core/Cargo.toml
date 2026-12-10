@@ -1,0 +1,32 @@
+[package]
+name = "agent-core"
+version = "0.1.0"
+edition = "2021"
+description = "Thin Rust control plane, Axum gateway, ProviderGateway, MCP server, and HarnessDriver supervisor for agent-engine-android"
+
+[lib]
+name = "agent_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+hyper = { version = "1", features = ["full"] }
+libc = "0.2"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "socks", "stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+tools-git = { path = "../tools-git" }
+tools-search = { path = "../tools-search" }
+tools-shell = { path = "../tools-shell" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

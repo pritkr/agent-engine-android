@@ -1,0 +1,19 @@
+# Target artifacts
+target/
+agentd/target/
+*.so
+*.apk
+*.aab
+*.idsig
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/**/build/
+android/.idea/
+*.iml
+
+# OS / Editor
+.DS_Store
+*.swp
+.env
