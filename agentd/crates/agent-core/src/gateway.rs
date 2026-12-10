@@ -13,10 +13,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tools_git::{GitError, GitService};
+use tools_search::{SearchError, SearchService};
+use tools_shell::{ExecutionContext, ShellError, ShellRunner};
 
 /// Configuration for the upstream LLM provider proxy (`/proxy/v1/*`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +125,28 @@ impl ProviderGateway {
             .map_err(|_| "provider client lock poisoned".to_string())?;
         *client_guard = new_client;
         Ok(())
+    }
+
+    /// Returns a snapshot of the current provider configuration.
+    pub fn get_config(&self) -> Result<ProviderConfig, String> {
+        self.config
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| "provider config lock poisoned".to_string())
+    }
+
+    /// Returns a JSON representation of the current provider configuration with `api_key` redacted.
+    pub fn redacted_config(&self) -> Result<Value, String> {
+        let cfg = self.get_config()?;
+        let has_api_key = cfg.api_key.as_deref().is_some_and(|k| !k.is_empty());
+        Ok(json!({
+            "base_url": cfg.base_url,
+            "api_key": if has_api_key { json!("***REDACTED***") } else { Value::Null },
+            "has_api_key": has_api_key,
+            "api_key_header": cfg.api_key_header,
+            "proxy_url": cfg.proxy_url,
+            "extra_headers": cfg.extra_headers,
+        }))
     }
 
     pub async fn forward(&self, subpath: &str, req: Request) -> Response {
@@ -253,6 +279,7 @@ pub struct GatewayState {
     pub harness: Arc<dyn HarnessDriver>,
     pub provider_gateway: Arc<ProviderGateway>,
     pub local_client: reqwest::Client,
+    pub workspace_root: Option<PathBuf>,
 }
 
 /// Generates a 32-character CSPRNG hex password for `opencode:<password>`.
@@ -285,6 +312,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/local/git/{*action}", post(local_git_handler))
         .route("/local/search", post(local_search_handler))
         .route("/local/shell", post(local_shell_handler))
+        .route(
+            "/local/provider",
+            get(get_local_provider_handler).post(post_local_provider_handler),
+        )
+        .route("/local/workspaces", get(local_workspaces_handler))
         .route("/mcp", post(mcp_handler).get(mcp_get_handler))
         .route("/proxy/v1/{*path}", any(proxy_v1_handler))
         .route("/proxy/v1", any(proxy_v1_root_handler))
@@ -306,6 +338,16 @@ pub async fn start_gateway(
     provider_config: ProviderConfig,
     password_override: Option<String>,
 ) -> Result<GatewayHandle, String> {
+    start_gateway_with_workspace(harness, provider_config, password_override, None).await
+}
+
+/// Binds `127.0.0.1:0` and spawns the Axum gateway with an optional workspace root.
+pub async fn start_gateway_with_workspace(
+    harness: Arc<dyn HarnessDriver>,
+    provider_config: ProviderConfig,
+    password_override: Option<String>,
+    workspace_root: Option<PathBuf>,
+) -> Result<GatewayHandle, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("failed to bind 127.0.0.1:0: {e}"))?;
@@ -326,6 +368,7 @@ pub async fn start_gateway(
         harness,
         provider_gateway: provider_gateway.clone(),
         local_client,
+        workspace_root,
     });
 
     let app = build_router(state);
@@ -415,32 +458,329 @@ async fn health_handler(State(state): State<Arc<GatewayState>>) -> impl IntoResp
     }))
 }
 
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+async fn run_git_action(action: &str, payload: &Value) -> Result<Value, (StatusCode, String)> {
+    let repo_path = payload
+        .get("repo_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "missing 'repo_path'".to_string()))?
+        .to_string();
+
+    match action {
+        "status" => {
+            let res = tokio::task::spawn_blocking(move || GitService::status(&repo_path))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| {
+                    let st = if matches!(e, GitError::InvalidRepo(_)) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    (st, e.to_string())
+                })?;
+            serde_json::to_value(res)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        "diff" => {
+            let staged_filter = payload.get("staged").and_then(|v| v.as_bool());
+            let mut diffs = tokio::task::spawn_blocking(move || GitService::diff(&repo_path))
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| {
+                    let st = if matches!(e, GitError::InvalidRepo(_)) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    (st, e.to_string())
+                })?;
+            if let Some(staged) = staged_filter {
+                diffs.retain(|d| d.staged == staged);
+            }
+            serde_json::to_value(diffs)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        "log" => {
+            let limit = payload
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20) as usize;
+            let commits =
+                tokio::task::spawn_blocking(move || GitService::log(&repo_path, limit))
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .map_err(|e| {
+                        let st = if matches!(e, GitError::InvalidRepo(_)) {
+                            StatusCode::BAD_REQUEST
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        };
+                        (st, e.to_string())
+                    })?;
+            serde_json::to_value(commits)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        "commit" => {
+            let message = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or((StatusCode::BAD_REQUEST, "missing 'message'".to_string()))?
+                .to_string();
+            let commit =
+                tokio::task::spawn_blocking(move || GitService::commit(&repo_path, &message))
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .map_err(|e| {
+                        let st = if matches!(e, GitError::InvalidRepo(_)) {
+                            StatusCode::BAD_REQUEST
+                        } else {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        };
+                        (st, e.to_string())
+                    })?;
+            serde_json::to_value(commit)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        "fallback" => {
+            let args: Vec<String> = payload
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let git_bin_path = payload
+                .get("git_bin_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("git");
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = GitService::run_fallback_git(&repo_path, &arg_refs, git_bin_path)
+                .await
+                .map_err(|e| {
+                    let st = if matches!(e, GitError::InvalidRepo(_)) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    (st, e.to_string())
+                })?;
+            serde_json::to_value(out)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("unknown git action: {other}"),
+        )),
+    }
+}
+
+async fn run_search(payload: &Value) -> Result<Value, (StatusCode, String)> {
+    let root = payload
+        .get("root")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "missing 'root'".to_string()))?
+        .to_string();
+    let pattern = payload
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "missing 'pattern'".to_string()))?
+        .to_string();
+    let max_results = payload
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100) as usize;
+
+    let matches =
+        tokio::task::spawn_blocking(move || SearchService::search(&root, &pattern, max_results))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| {
+                let st = match e {
+                    SearchError::InvalidRoot(_) | SearchError::InvalidPattern(_) => {
+                        StatusCode::BAD_REQUEST
+                    }
+                    SearchError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (st, e.to_string())
+            })?;
+
+    serde_json::to_value(matches).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn run_shell(state: &GatewayState, payload: &Value) -> Result<Value, (StatusCode, String)> {
+    let cmd = payload
+        .get("command")
+        .or_else(|| payload.get("cmd"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "missing 'command'".to_string()))?
+        .to_string();
+
+    let cwd = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| state.workspace_root.clone())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()));
+
+    let bin_dir = payload
+        .get("bin_dir")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_default();
+
+    let mut ctx = ExecutionContext::new(cwd, bin_dir);
+    if let Some(env_obj) = payload.get("env").and_then(|v| v.as_object()) {
+        let env_map: HashMap<String, String> = env_obj
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect();
+        ctx = ctx.with_env(env_map);
+    }
+    if let Some(busybox) = payload
+        .get("busybox_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        ctx = ctx.with_busybox(busybox);
+    }
+
+    let timeout_ms = payload
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30_000);
+
+    let out = ShellRunner::exec(&ctx, &cmd, timeout_ms, Default::default())
+        .await
+        .map_err(|e| {
+            let st = match e {
+                ShellError::InvalidCwd(_) => StatusCode::BAD_REQUEST,
+                ShellError::TimedOut { .. } => StatusCode::GATEWAY_TIMEOUT,
+                ShellError::Cancelled { .. } => StatusCode::REQUEST_TIMEOUT,
+                ShellError::Spawn(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (st, e.to_string())
+        })?;
+
+    serde_json::to_value(out).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 async fn local_git_handler(
     Path(action): Path<String>,
     Json(payload): Json<Value>,
-) -> impl IntoResponse {
-    Json(json!({
-        "tool": "git",
-        "action": action,
-        "status": "ok",
-        "payload": payload,
-    }))
+) -> Response {
+    let action = action.trim_start_matches('/');
+    match run_git_action(action, &payload).await {
+        Ok(result) => Json(json!({
+            "tool": "git",
+            "action": action,
+            "status": "ok",
+            "result": result,
+        }))
+        .into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
 }
 
-async fn local_search_handler(Json(payload): Json<Value>) -> impl IntoResponse {
-    Json(json!({
-        "tool": "search",
-        "status": "ok",
-        "payload": payload,
-    }))
+async fn local_search_handler(Json(payload): Json<Value>) -> Response {
+    match run_search(&payload).await {
+        Ok(matches) => Json(json!({
+            "tool": "search",
+            "status": "ok",
+            "matches": matches,
+        }))
+        .into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
 }
 
-async fn local_shell_handler(Json(payload): Json<Value>) -> impl IntoResponse {
+async fn local_shell_handler(
+    State(state): State<Arc<GatewayState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    match run_shell(&state, &payload).await {
+        Ok(result) => Json(json!({
+            "tool": "shell",
+            "status": "ok",
+            "result": result,
+        }))
+        .into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn get_local_provider_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    match state.provider_gateway.redacted_config() {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_local_provider_handler(
+    State(state): State<Arc<GatewayState>>,
+    Json(new_config): Json<ProviderConfig>,
+) -> Response {
+    if let Err(e) = state.provider_gateway.update_config(new_config) {
+        return json_error(StatusCode::BAD_REQUEST, e);
+    }
+    match state.provider_gateway.redacted_config() {
+        Ok(cfg) => Json(json!({
+            "status": "ok",
+            "provider": cfg,
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn local_workspaces_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    let Some(root) = state.workspace_root.as_ref() else {
+        return Json(json!({
+            "workspace_root": Value::Null,
+            "workspaces": [],
+        }))
+        .into_response();
+    };
+
+    let mut workspaces = Vec::new();
+    if root.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let path = entry.path().to_string_lossy().into_owned();
+                    workspaces.push(json!({
+                        "name": name,
+                        "path": path,
+                    }));
+                }
+            }
+        }
+    }
+    workspaces.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+
     Json(json!({
-        "tool": "shell",
-        "status": "ok",
-        "payload": payload,
+        "workspace_root": root.to_string_lossy(),
+        "workspaces": workspaces,
     }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,7 +803,10 @@ async fn mcp_get_handler() -> impl IntoResponse {
     )
 }
 
-async fn mcp_handler(Json(req): Json<JsonRpcRequest>) -> impl IntoResponse {
+async fn mcp_handler(
+    State(state): State<Arc<GatewayState>>,
+    Json(req): Json<JsonRpcRequest>,
+) -> impl IntoResponse {
     let id = req.id.clone().unwrap_or(Value::Null);
 
     let result = match req.method.as_str() {
@@ -491,20 +834,12 @@ async fn mcp_handler(Json(req): Json<JsonRpcRequest>) -> impl IntoResponse {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or(json!({}));
-            match name {
-                "git_status" | "git_diff" | "git_commit" | "search_grep" | "shell_exec" => {
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string(&json!({
-                                "tool": name,
-                                "arguments": args,
-                                "status": "ok"
-                            })).unwrap_or_default()
-                        }],
-                        "isError": false
-                    })
-                }
+            let tool_result = match name {
+                "git_status" => run_git_action("status", &args).await,
+                "git_diff" => run_git_action("diff", &args).await,
+                "git_commit" => run_git_action("commit", &args).await,
+                "search_grep" => run_search(&args).await,
+                "shell_exec" => run_shell(&state, &args).await,
                 _ => {
                     return (
                         StatusCode::OK,
@@ -519,6 +854,23 @@ async fn mcp_handler(Json(req): Json<JsonRpcRequest>) -> impl IntoResponse {
                     )
                         .into_response();
                 }
+            };
+
+            match tool_result {
+                Ok(val) => json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string(&val).unwrap_or_default()
+                    }],
+                    "isError": false
+                }),
+                Err((_status, err_msg)) => json!({
+                    "content": [{
+                        "type": "text",
+                        "text": err_msg
+                    }],
+                    "isError": true
+                }),
             }
         }
         other => {
@@ -804,6 +1156,199 @@ mod tests {
         assert!(names.contains(&"search_grep"));
         assert!(names.contains(&"shell_exec"));
 
+        handle.shutdown();
+    }
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("agent_core_gw_{name}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_search_grep_finds_matches() {
+        let (mut handle, client) = spawn_test_gateway().await;
+        let dir = make_temp_dir("search");
+        std::fs::write(
+            dir.join("sample.rs"),
+            "fn agent_core_test_marker() {}\nfn other() {}\n",
+        )
+        .unwrap();
+
+        let url = format!("http://127.0.0.1:{}/mcp", handle.port);
+        let res = client
+            .post(&url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_grep",
+                    "arguments": {
+                        "root": dir.to_string_lossy(),
+                        "pattern": "agent_core_test_marker"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false);
+
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        let matches: Vec<Value> = serde_json::from_str(text).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["line_number"], 1);
+        assert!(matches[0]["line_text"]
+            .as_str()
+            .unwrap()
+            .contains("agent_core_test_marker"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_shell_exec_runs_command() {
+        let (mut handle, client) = spawn_test_gateway().await;
+        let dir = make_temp_dir("shell");
+
+        let url = format!("http://127.0.0.1:{}/mcp", handle.port);
+        let res = client
+            .post(&url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "shell_exec",
+                    "arguments": {
+                        "command": "echo hello_mcp_shell",
+                        "cwd": dir.to_string_lossy(),
+                        "timeout_ms": 5000
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false);
+
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        let out: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["stdout"].as_str().unwrap().trim(), "hello_mcp_shell");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_provider_get_redacts_api_key_and_post_updates_config() {
+        let harness = InProcessStub::new();
+        let initial = ProviderConfig {
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: Some("sk-secret-initial".to_string()),
+            ..Default::default()
+        };
+        let mut handle = start_gateway(harness, initial, None)
+            .await
+            .expect("gateway should start");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{}/local/provider", handle.port);
+
+        let get_res = client
+            .get(&url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), reqwest::StatusCode::OK);
+        let get_body: Value = get_res.json().await.unwrap();
+        assert_eq!(get_body["base_url"], "https://api.openai.com/v1");
+        assert_eq!(get_body["has_api_key"], true);
+        assert_ne!(get_body["api_key"], "sk-secret-initial");
+        assert_eq!(get_body["api_key"], "***REDACTED***");
+
+        let post_res = client
+            .post(&url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({
+                "base_url": "https://api.anthropic.com/v1",
+                "api_key": "sk-updated-secret",
+                "api_key_header": "x-api-key"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), reqwest::StatusCode::OK);
+        let post_body: Value = post_res.json().await.unwrap();
+        assert_eq!(post_body["status"], "ok");
+        assert_eq!(
+            post_body["provider"]["base_url"],
+            "https://api.anthropic.com/v1"
+        );
+        assert_eq!(post_body["provider"]["api_key"], "***REDACTED***");
+
+        let verify_res = client
+            .get(&url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        let verify_body: Value = verify_res.json().await.unwrap();
+        assert_eq!(verify_body["base_url"], "https://api.anthropic.com/v1");
+        assert_eq!(verify_body["api_key_header"], "x-api-key");
+        assert_eq!(verify_body["has_api_key"], true);
+        assert_eq!(verify_body["api_key"], "***REDACTED***");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_workspaces_lists_subdirectories() {
+        let root = make_temp_dir("workspaces");
+        std::fs::create_dir(root.join("alpha")).unwrap();
+        std::fs::create_dir(root.join("beta")).unwrap();
+        std::fs::write(root.join("not_a_dir.txt"), "hi").unwrap();
+
+        let harness = InProcessStub::new();
+        let mut handle =
+            start_gateway_with_workspace(harness, ProviderConfig::default(), None, Some(root.clone()))
+                .await
+                .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://127.0.0.1:{}/local/workspaces", handle.port);
+
+        let res = client
+            .get(&url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = res.json().await.unwrap();
+        let names: Vec<&str> = body["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        let _ = std::fs::remove_dir_all(&root);
         handle.shutdown();
     }
 }

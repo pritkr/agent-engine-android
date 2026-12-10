@@ -10,6 +10,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "harness-acp",
  "hyper",
  "jni",
  "libc",

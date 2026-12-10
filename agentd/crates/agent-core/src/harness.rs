@@ -1,7 +1,8 @@
+use harness_acp::{AcpConfig, AcpMessage, AcpToSseMapper, SseEvent};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -207,5 +208,327 @@ impl HarnessDriver for ExternalProcessHarness {
                 HarnessStatus::Stopped
             }
         })
+    }
+}
+
+/// ACP (Agent Client Protocol) stdio harness driver wrapping [`AcpConfig`] and
+/// [`AcpToSseMapper`].
+pub struct AcpHarnessDriver {
+    config: AcpConfig,
+    child: Mutex<Option<Child>>,
+    mapper: Mutex<AcpToSseMapper>,
+}
+
+impl AcpHarnessDriver {
+    /// Creates a new [`AcpHarnessDriver`] from the given [`AcpConfig`].
+    pub fn new(config: AcpConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            child: Mutex::new(None),
+            mapper: Mutex::new(AcpToSseMapper::new("default", "msg-0")),
+        })
+    }
+
+    /// Returns a reference to the underlying [`AcpConfig`].
+    pub fn config(&self) -> &AcpConfig {
+        &self.config
+    }
+
+    /// Returns the proxy base URL if this driver exposes one (none for stdio ACP).
+    pub fn proxy_base_url(&self) -> Option<String> {
+        None
+    }
+
+    /// Resets the internal [`AcpToSseMapper`] for a new assistant message turn.
+    pub async fn start_turn(&self, message_id: impl Into<String>) {
+        self.mapper.lock().await.start_turn(message_id);
+    }
+
+    /// Translates an [`AcpMessage`] into OpenCode-compatible [`SseEvent`]s.
+    pub async fn map_message(&self, msg: &AcpMessage) -> Vec<SseEvent> {
+        self.mapper.lock().await.map_message(msg)
+    }
+
+    /// Translates a standalone ACP `session/update` payload into [`SseEvent`]s.
+    pub async fn map_update(&self, update: &serde_json::Value) -> Vec<SseEvent> {
+        self.mapper.lock().await.map_update(update)
+    }
+}
+
+impl HarnessDriver for AcpHarnessDriver {
+    fn name(&self) -> &str {
+        "acp"
+    }
+
+    fn start(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
+        Box::pin(async {
+            let mut guard = self.child.lock().await;
+            if let Some(existing) = guard.as_mut() {
+                if matches!(existing.try_wait(), Ok(None)) {
+                    return Ok(());
+                }
+                *guard = None;
+            }
+
+            let child = self
+                .config
+                .spawn()
+                .map_err(|e| HarnessError(format!("failed to spawn ACP harness: {e}")))?;
+
+            tracing::info!(
+                pid = child.id(),
+                binary = %self.config.binary_path.display(),
+                "started ACP harness process"
+            );
+
+            *guard = Some(child);
+            Ok(())
+        })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
+        Box::pin(async {
+            let mut guard = self.child.lock().await;
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                tracing::info!("stopped ACP harness process");
+            }
+            Ok(())
+        })
+    }
+
+    fn upstream_base_url(&self) -> Option<String> {
+        self.proxy_base_url()
+    }
+
+    fn status(&self) -> BoxFuture<'_, HarnessStatus> {
+        Box::pin(async {
+            let mut guard = self.child.lock().await;
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => HarnessStatus::Running {
+                        port: None,
+                        pid: child.id(),
+                    },
+                    _ => {
+                        *guard = None;
+                        HarnessStatus::Stopped
+                    }
+                }
+            } else {
+                HarnessStatus::Stopped
+            }
+        })
+    }
+}
+
+/// Status snapshot for a single registered harness driver.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HarnessEntryStatus {
+    pub name: String,
+    pub active: bool,
+    pub status: HarnessStatus,
+}
+
+struct HarnessRegistryInner {
+    drivers: HashMap<String, Arc<dyn HarnessDriver>>,
+    order: Vec<String>,
+    active: Option<String>,
+}
+
+/// Thread-safe registry of [`HarnessDriver`] instances with an active driver selection.
+#[derive(Clone)]
+pub struct HarnessRegistry {
+    inner: Arc<RwLock<HarnessRegistryInner>>,
+}
+
+impl Default for HarnessRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HarnessRegistry {
+    /// Creates an empty [`HarnessRegistry`].
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(HarnessRegistryInner {
+                drivers: HashMap::new(),
+                order: Vec::new(),
+                active: None,
+            })),
+        }
+    }
+
+    /// Registers a [`HarnessDriver`]. The first registered driver becomes active by default.
+    pub fn register(&self, driver: Arc<dyn HarnessDriver>) {
+        let name = driver.name().to_string();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !inner.drivers.contains_key(&name) {
+            inner.order.push(name.clone());
+        }
+        inner.drivers.insert(name.clone(), driver);
+        if inner.active.is_none() {
+            inner.active = Some(name);
+        }
+    }
+
+    /// Returns the name of the currently active driver, if any.
+    pub fn active_name(&self) -> Option<String> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.active.clone()
+    }
+
+    /// Returns the currently active driver, if any.
+    pub fn active_driver(&self) -> Option<Arc<dyn HarnessDriver>> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .active
+            .as_ref()
+            .and_then(|name| inner.drivers.get(name).cloned())
+    }
+
+    /// Looks up a registered driver by name.
+    pub fn get(&self, name: &str) -> Option<Arc<dyn HarnessDriver>> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.drivers.get(name).cloned()
+    }
+
+    /// Switches the active driver to `name`, returning an error if `name` is not registered.
+    pub fn switch_active(&self, name: &str) -> Result<(), HarnessError> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !inner.drivers.contains_key(name) {
+            return Err(HarnessError(format!("unknown harness driver: {name}")));
+        }
+        inner.active = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Lists all registered drivers along with their active flag and current status.
+    pub async fn list_status(&self) -> Vec<HarnessEntryStatus> {
+        let snapshot: Vec<(String, Arc<dyn HarnessDriver>, bool)> = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            inner
+                .order
+                .iter()
+                .filter_map(|name| {
+                    inner.drivers.get(name).map(|driver| {
+                        let active = inner.active.as_deref() == Some(name.as_str());
+                        (name.clone(), driver.clone(), active)
+                    })
+                })
+                .collect()
+        };
+
+        let mut results = Vec::with_capacity(snapshot.len());
+        for (name, driver, active) in snapshot {
+            let status = driver.status().await;
+            results.push(HarnessEntryStatus {
+                name,
+                active,
+                status,
+            });
+        }
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn acp_harness_driver_basics_and_mapper() {
+        let cfg = AcpConfig::new("/nonexistent/acp-binary");
+        let driver = AcpHarnessDriver::new(cfg);
+
+        assert_eq!(driver.name(), "acp");
+        assert_eq!(driver.upstream_base_url(), None);
+        assert_eq!(driver.proxy_base_url(), None);
+        assert_eq!(driver.status().await, HarnessStatus::Stopped);
+
+        let err = driver.start().await.unwrap_err();
+        assert!(err.to_string().contains("failed to spawn ACP harness"));
+
+        driver.start_turn("msg-1").await;
+        let notif = AcpMessage::notification(
+            "session/update",
+            Some(json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "hello" }
+                }
+            })),
+        );
+        let events = driver.map_message(&notif).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "message.part.updated");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_harness_driver_process_lifecycle() {
+        let cfg = AcpConfig::new("sleep").with_args(["10"]);
+        let driver = AcpHarnessDriver::new(cfg);
+
+        driver.start().await.expect("start sleep process");
+        match driver.status().await {
+            HarnessStatus::Running { port, pid } => {
+                assert_eq!(port, None);
+                assert!(pid.is_some());
+            }
+            other => panic!("expected Running status, got {other:?}"),
+        }
+
+        driver.stop().await.expect("stop sleep process");
+        assert_eq!(driver.status().await, HarnessStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn harness_registry_register_switch_and_reject_unknown() {
+        let registry = HarnessRegistry::new();
+        assert_eq!(registry.active_name(), None);
+        assert!(registry.active_driver().is_none());
+
+        let stub = InProcessStub::new();
+        let acp = AcpHarnessDriver::new(AcpConfig::new("/usr/bin/env"));
+
+        registry.register(stub);
+        assert_eq!(registry.active_name().as_deref(), Some("in-process-stub"));
+
+        registry.register(acp);
+        assert_eq!(registry.active_name().as_deref(), Some("in-process-stub"));
+
+        let statuses = registry.list_status().await;
+        assert_eq!(
+            statuses,
+            vec![
+                HarnessEntryStatus {
+                    name: "in-process-stub".to_string(),
+                    active: true,
+                    status: HarnessStatus::Stub,
+                },
+                HarnessEntryStatus {
+                    name: "acp".to_string(),
+                    active: false,
+                    status: HarnessStatus::Stopped,
+                },
+            ]
+        );
+
+        registry.switch_active("acp").expect("switch to acp");
+        assert_eq!(registry.active_name().as_deref(), Some("acp"));
+        assert_eq!(
+            registry.active_driver().map(|d| d.name().to_string()),
+            Some("acp".to_string())
+        );
+
+        let err = registry
+            .switch_active("does-not-exist")
+            .expect_err("unknown driver should fail");
+        assert!(err.to_string().contains("unknown harness driver"));
+        assert_eq!(registry.active_name().as_deref(), Some("acp"));
     }
 }

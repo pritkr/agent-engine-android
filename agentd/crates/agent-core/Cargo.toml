@@ -24,6 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+harness-acp = { path = "../harness-acp" }
 tools-git = { path = "../tools-git" }
 tools-search = { path = "../tools-search" }
 tools-shell = { path = "../tools-shell" }
