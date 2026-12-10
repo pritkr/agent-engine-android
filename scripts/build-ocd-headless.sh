@@ -17,6 +17,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 OCD_REPO="${OCD_REPO:-https://github.com/sphinxid/ocd}"
 OCD_REF="${OCD_REF:-HEAD}"
+OCD_INSPECT_DIR="${OCD_INSPECT_DIR:-/tmp/ocd-inspect}"
 OCD_SRC_DIR="${OCD_SRC_DIR:-/tmp/ocd-headless-build}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/ocd}"
 ANDROID_API="${ANDROID_API:-26}"
@@ -35,7 +36,11 @@ fi
 echo "==> Preparing sphinxid/ocd checkout at $OCD_SRC_DIR"
 if [[ ! -d "$OCD_SRC_DIR/.git" ]]; then
   rm -rf "$OCD_SRC_DIR"
-  git clone --depth 1 "$OCD_REPO" "$OCD_SRC_DIR"
+  if [[ -d "$OCD_INSPECT_DIR/.git" ]]; then
+    git clone --depth 1 "file://$OCD_INSPECT_DIR" "$OCD_SRC_DIR"
+  else
+    git clone --depth 1 "$OCD_REPO" "$OCD_SRC_DIR"
+  fi
 else
   git -C "$OCD_SRC_DIR" reset --hard "$OCD_REF"
   git -C "$OCD_SRC_DIR" clean -fdx
@@ -71,21 +76,32 @@ cargo_cfg = root / ".cargo/config.toml"
 if cargo_cfg.exists():
     cargo_cfg.write_text("# Headless Android build: mimalloc CFLAGS stripped\n")
 
-# 4. Stub oc_tui calls in crates/ocd/src/commands/mod.rs
+# 4. Stub oc_tui calls (tui_options, service_hooks, default_command, updater_hooks, mini) in crates/ocd/src/commands/mod.rs
 cmds_mod = root / "crates/ocd/src/commands/mod.rs"
 if cmds_mod.exists():
     c = cmds_mod.read_text()
     if "oc_tui" in c:
-        c = re.sub(
-            r'fn tui_options\([\s\S]*?^fn ',
-            'fn ',
+        stub = (
+            'async fn default_command(_global: &Global, _input: &Input) -> anyhow::Result<i32> {\n'
+            '    anyhow::bail!("TUI disabled in headless Android build")\n'
+            '}\n\n'
+            'async fn mini(_global: &Global, _input: &Input) -> anyhow::Result<i32> {\n'
+            '    anyhow::bail!("TUI disabled in headless Android build")\n'
+            '}\n\n'
+            '// ---------------------------------------------------------------------------------------------\n'
+        )
+        new_c, count = re.subn(
+            r'fn tui_options\([\s\S]*?^// ---------------------------------------------------------------------------------------------\n',
+            stub,
             c,
+            count=1,
             flags=re.MULTILINE,
         )
-        # Replace any remaining oc_tui::run / run_mini invocations cleanly
-        c = re.sub(r'oc_tui::run_mini\([^;]*\)\.await\?', 'anyhow::bail!("TUI disabled in headless Android build")', c)
-        c = re.sub(r'oc_tui::run\([^;]*\)\.await\?', 'anyhow::bail!("TUI disabled in headless Android build")', c)
-        cmds_mod.write_text(c)
+        if count == 0:
+            raise SystemExit("error: failed to locate TUI block in crates/ocd/src/commands/mod.rs")
+        if "oc_tui" in new_c:
+            raise SystemExit("error: remaining oc_tui references in crates/ocd/src/commands/mod.rs")
+        cmds_mod.write_text(new_c)
 
 # 5. Guard Bun auto-download on Android in crates/oc-plugin/src/bun.rs
 bun_rs = root / "crates/oc-plugin/src/bun.rs"

@@ -1,4 +1,4 @@
-use crate::harness::{HarnessDriver, HarnessStatus};
+use crate::harness::{HarnessRegistry, HarnessStatus};
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -276,7 +276,7 @@ fn is_hop_by_hop_or_auth(name: &HeaderName) -> bool {
 pub struct GatewayState {
     pub port: u16,
     pub password: String,
-    pub harness: Arc<dyn HarnessDriver>,
+    pub harnesses: Arc<HarnessRegistry>,
     pub provider_gateway: Arc<ProviderGateway>,
     pub local_client: reqwest::Client,
     pub workspace_root: Option<PathBuf>,
@@ -316,11 +316,16 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/local/provider",
             get(get_local_provider_handler).post(post_local_provider_handler),
         )
+        .route("/local/harnesses", get(get_local_harnesses_handler))
+        .route(
+            "/local/harnesses/active",
+            post(post_local_harnesses_active_handler),
+        )
         .route("/local/workspaces", get(local_workspaces_handler))
         .route("/mcp", post(mcp_handler).get(mcp_get_handler))
         .route("/proxy/v1/{*path}", any(proxy_v1_handler))
         .route("/proxy/v1", any(proxy_v1_root_handler))
-        .fallback(harness_fallback_handler)
+        .fallback(proxy_to_harness)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             basic_auth_middleware,
@@ -334,16 +339,16 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
 
 /// Binds `127.0.0.1:0` and spawns the Axum gateway onto the current Tokio runtime.
 pub async fn start_gateway(
-    harness: Arc<dyn HarnessDriver>,
+    harnesses: Arc<HarnessRegistry>,
     provider_config: ProviderConfig,
     password_override: Option<String>,
 ) -> Result<GatewayHandle, String> {
-    start_gateway_with_workspace(harness, provider_config, password_override, None).await
+    start_gateway_with_workspace(harnesses, provider_config, password_override, None).await
 }
 
 /// Binds `127.0.0.1:0` and spawns the Axum gateway with an optional workspace root.
 pub async fn start_gateway_with_workspace(
-    harness: Arc<dyn HarnessDriver>,
+    harnesses: Arc<HarnessRegistry>,
     provider_config: ProviderConfig,
     password_override: Option<String>,
     workspace_root: Option<PathBuf>,
@@ -365,7 +370,7 @@ pub async fn start_gateway_with_workspace(
     let state = Arc::new(GatewayState {
         port,
         password: password.clone(),
-        harness,
+        harnesses,
         provider_gateway: provider_gateway.clone(),
         local_client,
         workspace_root,
@@ -449,13 +454,49 @@ async fn basic_auth_middleware(
 }
 
 async fn health_handler(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
-    let harness_status: HarnessStatus = state.harness.status().await;
+    let (driver_name, harness_status) = match state.harnesses.active_driver() {
+        Some(driver) => (driver.name().to_string(), driver.status().await),
+        None => ("none".to_string(), HarnessStatus::Stopped),
+    };
     Json(json!({
         "status": "ok",
         "port": state.port,
-        "driver": state.harness.name(),
+        "driver": driver_name,
         "harness": harness_status,
     }))
+}
+
+#[derive(Deserialize)]
+struct SwitchHarnessRequest {
+    name: String,
+}
+
+async fn get_local_harnesses_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    let active = state.harnesses.active_name();
+    let harnesses = state.harnesses.list_status().await;
+    Json(json!({
+        "active": active,
+        "harnesses": harnesses,
+    }))
+    .into_response()
+}
+
+async fn post_local_harnesses_active_handler(
+    State(state): State<Arc<GatewayState>>,
+    Json(payload): Json<SwitchHarnessRequest>,
+) -> Response {
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "missing 'name'");
+    }
+    match state.harnesses.switch_active(name) {
+        Ok(()) => Json(json!({
+            "status": "ok",
+            "active": name,
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::NOT_FOUND, e.to_string()),
+    }
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -974,16 +1015,22 @@ async fn proxy_v1_root_handler(State(state): State<Arc<GatewayState>>, req: Requ
     state.provider_gateway.forward("", req).await
 }
 
-async fn harness_fallback_handler(
-    State(state): State<Arc<GatewayState>>,
-    req: Request,
-) -> Response {
-    let Some(base_url) = state.harness.upstream_base_url() else {
+async fn proxy_to_harness(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
+    let Some(driver) = state.harnesses.active_driver() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "no active harness driver"
+            })),
+        )
+            .into_response();
+    };
+    let Some(base_url) = driver.upstream_base_url() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "error": "no external harness upstream active",
-                "driver": state.harness.name()
+                "driver": driver.name()
             })),
         )
             .into_response();
@@ -1047,11 +1094,18 @@ async fn harness_fallback_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::InProcessStub;
+    use crate::harness::{AcpHarnessDriver, InProcessStub};
+    use harness_acp::AcpConfig;
+
+    fn test_registry() -> Arc<HarnessRegistry> {
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(InProcessStub::new());
+        registry
+    }
 
     async fn spawn_test_gateway() -> (GatewayHandle, reqwest::Client) {
-        let harness = InProcessStub::new();
-        let handle = start_gateway(harness, ProviderConfig::default(), None)
+        let harnesses = test_registry();
+        let handle = start_gateway(harnesses, ProviderConfig::default(), None)
             .await
             .expect("gateway should start");
         let client = reqwest::Client::builder()
@@ -1257,13 +1311,13 @@ mod tests {
 
     #[tokio::test]
     async fn local_provider_get_redacts_api_key_and_post_updates_config() {
-        let harness = InProcessStub::new();
+        let harnesses = test_registry();
         let initial = ProviderConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: Some("sk-secret-initial".to_string()),
             ..Default::default()
         };
-        let mut handle = start_gateway(harness, initial, None)
+        let mut handle = start_gateway(harnesses, initial, None)
             .await
             .expect("gateway should start");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1324,11 +1378,15 @@ mod tests {
         std::fs::create_dir(root.join("beta")).unwrap();
         std::fs::write(root.join("not_a_dir.txt"), "hi").unwrap();
 
-        let harness = InProcessStub::new();
-        let mut handle =
-            start_gateway_with_workspace(harness, ProviderConfig::default(), None, Some(root.clone()))
-                .await
-                .unwrap();
+        let harnesses = test_registry();
+        let mut handle = start_gateway_with_workspace(
+            harnesses,
+            ProviderConfig::default(),
+            None,
+            Some(root.clone()),
+        )
+        .await
+        .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("http://127.0.0.1:{}/local/workspaces", handle.port);
 
@@ -1349,6 +1407,74 @@ mod tests {
         assert_eq!(names, vec!["alpha", "beta"]);
 
         let _ = std::fs::remove_dir_all(&root);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_harnesses_lists_and_switches_active_driver() {
+        let harnesses = Arc::new(HarnessRegistry::new());
+        harnesses.register(InProcessStub::new());
+        harnesses.register(AcpHarnessDriver::new(AcpConfig::new("codex").with_args(["acp"])));
+
+        let mut handle = start_gateway(harnesses, ProviderConfig::default(), None)
+            .await
+            .expect("gateway should start");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let list_url = format!("http://127.0.0.1:{}/local/harnesses", handle.port);
+        let switch_url = format!("http://127.0.0.1:{}/local/harnesses/active", handle.port);
+
+        let list_res = client
+            .get(&list_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), reqwest::StatusCode::OK);
+        let list_body: Value = list_res.json().await.unwrap();
+        assert_eq!(list_body["active"], "in-process-stub");
+        let entries = list_body["harnesses"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "in-process-stub");
+        assert_eq!(entries[0]["active"], true);
+        assert_eq!(entries[1]["name"], "acp");
+        assert_eq!(entries[1]["active"], false);
+
+        // Switch active driver to "acp"
+        let switch_res = client
+            .post(&switch_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({ "name": "acp" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(switch_res.status(), reqwest::StatusCode::OK);
+        let switch_body: Value = switch_res.json().await.unwrap();
+        assert_eq!(switch_body["status"], "ok");
+        assert_eq!(switch_body["active"], "acp");
+
+        // Verify GET /local/harnesses reflects the switch
+        let verify_res = client
+            .get(&list_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verify_res.status(), reqwest::StatusCode::OK);
+        let verify_body: Value = verify_res.json().await.unwrap();
+        assert_eq!(verify_body["active"], "acp");
+        assert_eq!(verify_body["harnesses"][0]["active"], false);
+        assert_eq!(verify_body["harnesses"][1]["active"], true);
+
+        // Reject unknown driver with 404 Not Found
+        let bad_res = client
+            .post(&switch_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({ "name": "nonexistent" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), reqwest::StatusCode::NOT_FOUND);
+
         handle.shutdown();
     }
 }

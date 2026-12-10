@@ -12,6 +12,33 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 
+private const val WORKSPACES_ROOT_DOC_ID = "workspaces"
+
+/**
+ * Resolves [docId] safely under [root], returning `null` if [docId] has an invalid
+ * prefix or escapes [root] via path traversal (`..`).
+ */
+internal fun resolveSafeWorkspacePath(root: File, docId: String): File? {
+    val rootCanonical = root.canonicalFile
+    if (docId == WORKSPACES_ROOT_DOC_ID) {
+        return rootCanonical
+    }
+    if (!docId.startsWith("$WORKSPACES_ROOT_DOC_ID/")) {
+        return null
+    }
+    val relative = docId.removePrefix("$WORKSPACES_ROOT_DOC_ID/")
+    if (relative.isEmpty()) {
+        return null
+    }
+    val resolved = File(rootCanonical, relative).canonicalFile
+    if (resolved.path != rootCanonical.path &&
+        !resolved.path.startsWith(rootCanonical.path + File.separator)
+    ) {
+        return null
+    }
+    return resolved
+}
+
 class WorkspacesDocumentsProvider : DocumentsProvider() {
 
     companion object {
@@ -211,14 +238,8 @@ class WorkspacesDocumentsProvider : DocumentsProvider() {
         if (!docId.startsWith("$ROOT_DOC_ID/")) {
             throw FileNotFoundException("Invalid document ID: $docId")
         }
-        val relative = docId.removePrefix("$ROOT_DOC_ID/")
-        val rootCanonical = workspacesDir.canonicalFile
-        val resolved = File(rootCanonical, relative).canonicalFile
-        if (resolved.path != rootCanonical.path &&
-            !resolved.path.startsWith(rootCanonical.path + File.separator)
-        ) {
-            throw SecurityException("Path traversal blocked for document ID: $docId")
-        }
+        val resolved = resolveSafeWorkspacePath(workspacesDir, docId)
+            ?: throw SecurityException("Path traversal blocked for document ID: $docId")
         if (!resolved.exists()) {
             throw FileNotFoundException("Missing document: $docId")
         }

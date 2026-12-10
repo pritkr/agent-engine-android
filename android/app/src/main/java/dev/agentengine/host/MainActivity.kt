@@ -63,6 +63,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -918,6 +919,10 @@ private fun ToolsTabContent(
     var healthError by remember { mutableStateOf<String?>(null) }
     var isLoadingHealth by remember { mutableStateOf(false) }
 
+    var harnessList by remember { mutableStateOf<HarnessListResult?>(null) }
+    var harnessError by remember { mutableStateOf<String?>(null) }
+    var isSwitchingHarness by remember { mutableStateOf(false) }
+
     var repoPath by remember(activeWorkspace) { mutableStateOf(activeWorkspace) }
     var gitStatus by remember { mutableStateOf<GitStatusResult?>(null) }
     var gitDiff by remember { mutableStateOf<GitDiffResult?>(null) }
@@ -935,11 +940,27 @@ private fun ToolsTabContent(
         val activeClient = client ?: return
         isLoadingHealth = true
         healthError = null
+        harnessError = null
         scope.launch {
             activeClient.fetchHealth()
                 .onSuccess { health = it }
                 .onFailure { healthError = it.message ?: "Health check failed" }
+            activeClient.fetchHarnesses()
+                .onSuccess { harnessList = it }
+                .onFailure { harnessError = it.message }
             isLoadingHealth = false
+        }
+    }
+
+    fun onSwitchHarness(name: String) {
+        val activeClient = client ?: return
+        isSwitchingHarness = true
+        harnessError = null
+        scope.launch {
+            activeClient.switchHarness(name)
+                .onSuccess { refreshHealth() }
+                .onFailure { harnessError = it.message ?: "Failed to switch harness" }
+            isSwitchingHarness = false
         }
     }
 
@@ -949,6 +970,8 @@ private fun ToolsTabContent(
         } else {
             health = null
             healthError = null
+            harnessList = null
+            harnessError = null
         }
     }
 
@@ -1048,6 +1071,49 @@ private fun ToolsTabContent(
                         text = "Tap refresh to query /health",
                         style = MaterialTheme.typography.bodySmall
                     )
+                }
+
+                if (client != null) {
+                    val registeredHarnesses = harnessList?.harnesses?.takeIf { it.isNotEmpty() }
+                        ?: listOf("in-process-stub", "ocd", "acp")
+                    val activeHarness = harnessList?.active?.takeIf { it.isNotBlank() } ?: health?.driver
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text(
+                        text = "Registered Harnesses",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        registeredHarnesses.forEach { harnessName ->
+                            val isSelected = harnessName == activeHarness
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { if (!isSelected) onSwitchHarness(harnessName) },
+                                enabled = !isSwitchingHarness && !isLoadingHealth,
+                                label = { Text(harnessName) }
+                            )
+                        }
+                    }
+                    if (isSwitchingHarness) {
+                        Text(
+                            text = "Switching harness…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (harnessError != null) {
+                        Text(
+                            text = harnessError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }

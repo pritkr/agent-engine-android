@@ -59,6 +59,12 @@ data class WorkspaceInfo(
     val path: String
 )
 
+data class HarnessListResult(
+    val active: String,
+    val harnesses: List<String>,
+    val rawJson: String
+)
+
 class EngineHttpClient(
     private val port: Int,
     private val password: String
@@ -238,6 +244,58 @@ class EngineHttpClient(
                             )
                         )
                     }
+                }
+            }
+        }
+    }
+
+    suspend fun fetchHarnesses(): Result<HarnessListResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = request("GET", "/local/harnesses")
+            val trimmed = body.trim()
+            if (trimmed.startsWith("[")) {
+                val array = JSONArray(trimmed)
+                HarnessListResult(
+                    active = "",
+                    harnesses = parseHarnessNames(array),
+                    rawJson = body
+                )
+            } else {
+                val json = JSONObject(trimmed)
+                val dataObj = json.optJSONObject("data") ?: json.optJSONObject("result") ?: json
+                val active = dataObj.optString("active", "")
+                    .ifBlank { dataObj.optString("active_harness", "") }
+                val array = dataObj.optJSONArray("harnesses")
+                    ?: dataObj.optJSONArray("available")
+                    ?: dataObj.optJSONArray("registered")
+                    ?: JSONArray()
+                HarnessListResult(
+                    active = active,
+                    harnesses = parseHarnessNames(array),
+                    rawJson = body
+                )
+            }
+        }
+    }
+
+    suspend fun switchHarness(name: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("name", name)
+            }.toString()
+            request("POST", "/local/harnesses/active", payload)
+            Unit
+        }
+    }
+
+    private fun parseHarnessNames(array: JSONArray): List<String> = buildList {
+        for (i in 0 until array.length()) {
+            when (val item = array.opt(i)) {
+                is String -> if (item.isNotBlank()) add(item)
+                is JSONObject -> {
+                    val name = item.optString("name", "")
+                        .ifBlank { item.optString("id", "") }
+                    if (name.isNotBlank()) add(name)
                 }
             }
         }

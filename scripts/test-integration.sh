@@ -40,10 +40,10 @@ for abi in arm64-v8a armeabi-v7a; do
   echo "    Verified: $so_path ($(du -h "$so_path" | awk '{print $1}'))"
 done
 
-echo "==> [4/4] Building Android debug APK (./gradlew :app:assembleDebug)"
+echo "==> [4/4] Running Android unit tests & building debug APK (./gradlew testDebugUnitTest :app:assembleDebug)"
 (
   cd "$ANDROID_DIR"
-  ./gradlew :app:assembleDebug
+  ./gradlew testDebugUnitTest :app:assembleDebug
 )
 
 echo "==> All integration checks passed."
