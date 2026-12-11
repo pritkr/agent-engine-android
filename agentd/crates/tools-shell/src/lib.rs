@@ -44,6 +44,19 @@ impl ShellOutput {
     }
 }
 
+/// Backend used by [`ShellRunner`] to spawn shell commands.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ShellBackend {
+    /// Spawns the platform shell (or BusyBox `sh`) directly.
+    #[default]
+    PosixSpawn,
+    /// Delegates shell execution through a wrapper binary (e.g., Shizuku `rish` or a custom sandbox wrapper).
+    WrapperBinary {
+        binary: PathBuf,
+        base_args: Vec<String>,
+    },
+}
+
 /// Isolated, per-invocation execution context.
 ///
 /// Never mutates process-global working directory or environment variables.
@@ -53,6 +66,8 @@ pub struct ExecutionContext {
     pub env: HashMap<String, String>,
     pub bin_dir: PathBuf,
     pub busybox_path: Option<PathBuf>,
+    #[serde(default)]
+    pub backend: ShellBackend,
 }
 
 impl ExecutionContext {
@@ -62,6 +77,7 @@ impl ExecutionContext {
             env: HashMap::new(),
             bin_dir: bin_dir.into(),
             busybox_path: None,
+            backend: ShellBackend::default(),
         }
     }
 
@@ -72,6 +88,11 @@ impl ExecutionContext {
 
     pub fn with_busybox(mut self, busybox_path: impl Into<PathBuf>) -> Self {
         self.busybox_path = Some(busybox_path.into());
+        self
+    }
+
+    pub fn with_backend(mut self, backend: ShellBackend) -> Self {
+        self.backend = backend;
         self
     }
 
@@ -96,19 +117,29 @@ impl ExecutionContext {
 
     /// Resolves the shell executable and leading arguments for `cmd`.
     fn shell_command(&self, cmd: &str) -> Command {
-        let mut command = if let Some(ref busybox) = self.busybox_path {
-            let mut c = Command::new(busybox);
-            c.arg("sh").arg("-c").arg(cmd);
-            c
-        } else {
-            #[cfg(target_os = "android")]
-            let shell = "/system/bin/sh";
-            #[cfg(not(target_os = "android"))]
-            let shell = "/bin/sh";
+        let mut command = match &self.backend {
+            ShellBackend::WrapperBinary { binary, base_args } => {
+                let mut c = Command::new(binary);
+                c.args(base_args);
+                c.arg(cmd);
+                c
+            }
+            ShellBackend::PosixSpawn => {
+                if let Some(ref busybox) = self.busybox_path {
+                    let mut c = Command::new(busybox);
+                    c.arg("sh").arg("-c").arg(cmd);
+                    c
+                } else {
+                    #[cfg(target_os = "android")]
+                    let shell = "/system/bin/sh";
+                    #[cfg(not(target_os = "android"))]
+                    let shell = "/bin/sh";
 
-            let mut c = Command::new(shell);
-            c.arg("-c").arg(cmd);
-            c
+                    let mut c = Command::new(shell);
+                    c.arg("-c").arg(cmd);
+                    c
+                }
+            }
         };
 
         command.current_dir(&self.cwd);
@@ -319,5 +350,47 @@ mod tests {
             .expect_err("missing cwd should fail");
 
         assert!(matches!(err, ShellError::InvalidCwd(_)));
+    }
+
+    #[tokio::test]
+    async fn wrapper_binary_executes_and_cancels() {
+        let temp_dir = std::env::temp_dir();
+        let ctx = ExecutionContext::new(&temp_dir, &temp_dir).with_backend(
+            ShellBackend::WrapperBinary {
+                binary: PathBuf::from("/bin/sh"),
+                base_args: vec!["-c".to_string()],
+            },
+        );
+
+        let out = ShellRunner::exec(
+            &ctx,
+            "printf '%s' wrapped_ok",
+            5_000,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("wrapper binary command should succeed");
+
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "wrapped_ok");
+        assert!(out.stderr.is_empty());
+
+        let token = CancellationToken::new();
+        let cancel_handle = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_handle.cancel();
+        });
+
+        let start = Instant::now();
+        let err = ShellRunner::exec(&ctx, "sleep 10", 10_000, token)
+            .await
+            .expect_err("wrapper binary command should be cancelled");
+
+        assert!(matches!(err, ShellError::Cancelled { .. }));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancellation should abort promptly"
+        );
     }
 }

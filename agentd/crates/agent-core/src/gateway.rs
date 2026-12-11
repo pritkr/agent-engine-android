@@ -3,14 +3,16 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseAxumEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ use std::sync::{Arc, RwLock};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_stream::wrappers::BroadcastStream;
 use tools_git::{GitError, GitService};
 use tools_search::{SearchError, SearchService};
 use tools_shell::{ExecutionContext, ShellError, ShellRunner};
@@ -280,6 +283,7 @@ pub struct GatewayState {
     pub provider_gateway: Arc<ProviderGateway>,
     pub local_client: reqwest::Client,
     pub workspace_root: Option<PathBuf>,
+    pub bin_dir: Option<PathBuf>,
 }
 
 /// Generates a 32-character CSPRNG hex password for `opencode:<password>`.
@@ -322,6 +326,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             post(post_local_harnesses_active_handler),
         )
         .route("/local/workspaces", get(local_workspaces_handler))
+        .route("/local/binaries", get(get_local_binaries_handler))
+        .route(
+            "/local/binaries/install",
+            post(post_local_binaries_install_handler),
+        )
+        .route("/session", post(post_session_handler))
+        .route("/session/{id}/message", post(post_session_message_handler))
+        .route("/event", get(get_event_handler))
         .route("/mcp", post(mcp_handler).get(mcp_get_handler))
         .route("/proxy/v1/{*path}", any(proxy_v1_handler))
         .route("/proxy/v1", any(proxy_v1_root_handler))
@@ -353,6 +365,24 @@ pub async fn start_gateway_with_workspace(
     password_override: Option<String>,
     workspace_root: Option<PathBuf>,
 ) -> Result<GatewayHandle, String> {
+    start_gateway_with_dirs(
+        harnesses,
+        provider_config,
+        password_override,
+        workspace_root,
+        None,
+    )
+    .await
+}
+
+/// Binds `127.0.0.1:0` and spawns the Axum gateway with optional workspace root and bin directory.
+pub async fn start_gateway_with_dirs(
+    harnesses: Arc<HarnessRegistry>,
+    provider_config: ProviderConfig,
+    password_override: Option<String>,
+    workspace_root: Option<PathBuf>,
+    bin_dir: Option<PathBuf>,
+) -> Result<GatewayHandle, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("failed to bind 127.0.0.1:0: {e}"))?;
@@ -374,6 +404,7 @@ pub async fn start_gateway_with_workspace(
         provider_gateway: provider_gateway.clone(),
         local_client,
         workspace_root,
+        bin_dir,
     });
 
     let app = build_router(state);
@@ -824,6 +855,293 @@ async fn local_workspaces_handler(State(state): State<Arc<GatewayState>>) -> Res
     .into_response()
 }
 
+async fn get_local_binaries_handler(State(state): State<Arc<GatewayState>>) -> Response {
+    let Some(bin_dir) = state.bin_dir.as_ref() else {
+        return Json(json!({
+            "bin_dir": Value::Null,
+            "binaries": [],
+        }))
+        .into_response();
+    };
+
+    let mut binaries = Vec::new();
+    if bin_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(bin_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let path = entry.path().to_string_lossy().into_owned();
+                        let size_bytes = meta.len();
+                        #[cfg(unix)]
+                        let executable = {
+                            use std::os::unix::fs::PermissionsExt;
+                            (meta.permissions().mode() & 0o111) != 0
+                        };
+                        #[cfg(not(unix))]
+                        let executable = false;
+                        binaries.push(json!({
+                            "name": name,
+                            "path": path,
+                            "size_bytes": size_bytes,
+                            "executable": executable,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    binaries.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+
+    Json(json!({
+        "bin_dir": bin_dir.to_string_lossy(),
+        "binaries": binaries,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct InstallBinaryRequest {
+    name: String,
+    url: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn is_valid_binary_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+async fn post_local_binaries_install_handler(
+    State(state): State<Arc<GatewayState>>,
+    Json(payload): Json<InstallBinaryRequest>,
+) -> Response {
+    let name = payload.name.trim();
+    if !is_valid_binary_name(name) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid binary name: must not be empty or contain '/', '\\', or '..'",
+        );
+    }
+
+    let url = payload.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid url: must start with http:// or https://",
+        );
+    }
+
+    let Some(bin_dir) = state.bin_dir.as_ref() else {
+        return json_error(StatusCode::BAD_REQUEST, "bin_dir is not configured");
+    };
+
+    if let Err(e) = tokio::fs::create_dir_all(bin_dir).await {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create bin_dir: {e}"),
+        );
+    }
+
+    let resp = match state.local_client.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("failed to download binary: {e}"),
+            );
+        }
+    };
+    if !resp.status().is_success() {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("download returned HTTP {}", resp.status()),
+        );
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("failed to read downloaded binary body: {e}"),
+            );
+        }
+    };
+
+    let digest = Sha256::digest(&bytes);
+    let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(expected) = payload
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !actual_hex.eq_ignore_ascii_case(expected) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("sha256 mismatch: expected {expected}, got {actual_hex}"),
+            );
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = bin_dir.join(format!(".{name}.tmp.{nanos}"));
+    let dest_path = bin_dir.join(name);
+
+    if let Err(e) = tokio::fs::write(&tmp_path, &bytes).await {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to write temporary binary file: {e}"),
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)).await
+        {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to set executable permissions: {e}"),
+            );
+        }
+    }
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to finalize binary install: {e}"),
+        );
+    }
+
+    Json(json!({
+        "status": "ok",
+        "name": name,
+        "path": dest_path.to_string_lossy(),
+        "size_bytes": bytes.len(),
+        "sha256": actual_hex,
+    }))
+    .into_response()
+}
+
+async fn post_session_handler(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
+    let Some(driver) = state.harnesses.active_driver() else {
+        return proxy_to_harness(State(state), req).await;
+    };
+    let Some(acp) = driver.as_acp() else {
+        return proxy_to_harness(State(state), req).await;
+    };
+
+    match acp.create_session().await {
+        Ok(session_id) => Json(json!({ "id": session_id })).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn post_session_message_handler(
+    State(state): State<Arc<GatewayState>>,
+    Path(session_id): Path<String>,
+    req: Request,
+) -> Response {
+    let Some(driver) = state.harnesses.active_driver() else {
+        return proxy_to_harness(State(state), req).await;
+    };
+    let Some(acp) = driver.as_acp() else {
+        return proxy_to_harness(State(state), req).await;
+    };
+
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("failed to read body: {e}")),
+    };
+    let payload: Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
+    };
+
+    let text = extract_prompt_text(&payload);
+    if text.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "missing message text");
+    }
+
+    match acp.send_prompt(&session_id, &text).await {
+        Ok(message_id) => Json(json!({
+            "info": {
+                "id": message_id,
+                "sessionID": session_id,
+            }
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+fn extract_prompt_text(payload: &Value) -> String {
+    if let Some(parts) = payload.get("parts").and_then(Value::as_array) {
+        let joined: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect();
+        if !joined.is_empty() {
+            return joined.join("\n");
+        }
+    }
+    payload
+        .get("text")
+        .or_else(|| payload.get("content"))
+        .or_else(|| payload.get("prompt"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn get_event_handler(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
+    let Some(driver) = state.harnesses.active_driver() else {
+        return proxy_to_harness(State(state), req).await;
+    };
+    let Some(acp) = driver.as_acp() else {
+        return proxy_to_harness(State(state), req).await;
+    };
+
+    let rx = acp.subscribe_sse();
+    let stream = BroadcastStream::new(rx).filter_map(|res| async move {
+        match res {
+            Ok(json_str) => match serde_json::from_str::<harness_acp::SseEvent>(&json_str) {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev.data).unwrap_or_else(|_| "{}".to_string());
+                    Some(Ok::<SseAxumEvent, std::convert::Infallible>(
+                        SseAxumEvent::default().event(ev.event).data(data),
+                    ))
+                }
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     #[allow(dead_code)]
@@ -1094,7 +1412,7 @@ async fn proxy_to_harness(State(state): State<Arc<GatewayState>>, req: Request) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::{AcpHarnessDriver, InProcessStub};
+    use crate::harness::{AcpHarnessDriver, HarnessDriver, InProcessStub};
     use harness_acp::AcpConfig;
 
     fn test_registry() -> Arc<HarnessRegistry> {
@@ -1475,6 +1793,181 @@ mod tests {
             .unwrap();
         assert_eq!(bad_res.status(), reqwest::StatusCode::NOT_FOUND);
 
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_binaries_install_rejects_traversal_and_lists_installed() {
+        let bin_dir = make_temp_dir("binaries");
+        let harnesses = test_registry();
+        let mut handle = start_gateway_with_dirs(
+            harnesses,
+            ProviderConfig::default(),
+            None,
+            None,
+            Some(bin_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let list_url = format!("http://127.0.0.1:{}/local/binaries", handle.port);
+        let install_url = format!("http://127.0.0.1:{}/local/binaries/install", handle.port);
+
+        // Reject path traversal with '..' and '/'
+        for bad_name in ["../evil", "..", "sub/bin", "a..b"] {
+            let res = client
+                .post(&install_url)
+                .basic_auth("opencode", Some(&handle.password))
+                .json(&json!({
+                    "name": bad_name,
+                    "url": "http://127.0.0.1:1/unused"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "expected 400 for bad name '{bad_name}'"
+            );
+        }
+
+        // Spin up a tiny local HTTP server serving a mock binary
+        let payload_bytes = b"#!/bin/sh\necho mock_bin\n".to_vec();
+        let expected_sha: String = Sha256::digest(&payload_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bytes_clone = payload_bytes.clone();
+        let mock_app = Router::new().route(
+            "/mock-tool",
+            get(move || {
+                let body = bytes_clone.clone();
+                async move { body }
+            }),
+        );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        // Wrong sha256 -> 400 Bad Request
+        let bad_sha_res = client
+            .post(&install_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({
+                "name": "mock-tool",
+                "url": format!("http://127.0.0.1:{}/mock-tool", mock_addr.port()),
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sha_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Valid install with matching sha256 -> 200 OK
+        let ok_res = client
+            .post(&install_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({
+                "name": "mock-tool",
+                "url": format!("http://127.0.0.1:{}/mock-tool", mock_addr.port()),
+                "sha256": expected_sha
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+        let ok_body: Value = ok_res.json().await.unwrap();
+        assert_eq!(ok_body["status"], "ok");
+        assert_eq!(ok_body["name"], "mock-tool");
+        assert_eq!(ok_body["size_bytes"], payload_bytes.len());
+
+        // GET /local/binaries lists the installed binary
+        let list_res = client
+            .get(&list_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), reqwest::StatusCode::OK);
+        let list_body: Value = list_res.json().await.unwrap();
+        let bins = list_body["binaries"].as_array().unwrap();
+        assert_eq!(bins.len(), 1);
+        assert_eq!(bins[0]["name"], "mock-tool");
+        assert_eq!(bins[0]["size_bytes"], payload_bytes.len());
+        #[cfg(unix)]
+        assert_eq!(bins[0]["executable"], true);
+
+        mock_task.abort();
+        let _ = std::fs::remove_dir_all(&bin_dir);
+        handle.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_gateway_session_message_and_sse_event_stream() {
+        let script = r#"IFS= read -r _req && printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gw_acp_chunk"}}}}'"#;
+        let acp_driver = AcpHarnessDriver::new(AcpConfig::new("sh").with_args(["-c", script]));
+        acp_driver.start().await.expect("start mock acp");
+
+        let harnesses = Arc::new(HarnessRegistry::new());
+        harnesses.register(acp_driver.clone());
+
+        let mut handle = start_gateway(harnesses, ProviderConfig::default(), None)
+            .await
+            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Connect to GET /event SSE stream first
+        let event_url = format!("http://127.0.0.1:{}/event", handle.port);
+        let sse_res = client
+            .get(&event_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_res.status(), reqwest::StatusCode::OK);
+
+        // Create session via POST /session
+        let session_url = format!("http://127.0.0.1:{}/session", handle.port);
+        let ses_res = client
+            .post(&session_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ses_res.status(), reqwest::StatusCode::OK);
+        let ses_body: Value = ses_res.json().await.unwrap();
+        let sid = ses_body["id"].as_str().unwrap().to_string();
+
+        // Send prompt via POST /session/{id}/message
+        let msg_url = format!("http://127.0.0.1:{}/session/{}/message", handle.port, sid);
+        let msg_res = client
+            .post(&msg_url)
+            .basic_auth("opencode", Some(&handle.password))
+            .json(&json!({
+                "parts": [{ "type": "text", "text": "hello" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(msg_res.status(), reqwest::StatusCode::OK);
+
+        // Read SSE chunk from GET /event
+        let mut stream = sse_res.bytes_stream();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+            .await
+            .expect("timed out waiting for SSE chunk")
+            .expect("stream ended")
+            .expect("chunk error");
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("event: message.part.updated"), "got: {text}");
+        assert!(text.contains("gw_acp_chunk"), "got: {text}");
+
+        let _ = acp_driver.stop().await;
         handle.shutdown();
     }
 }

@@ -3,7 +3,7 @@ pub mod harness;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
 
-use gateway::{start_gateway_with_workspace, GatewayHandle, ProviderConfig, ProviderGateway};
+use gateway::{start_gateway_with_dirs, GatewayHandle, ProviderConfig, ProviderGateway};
 use harness::{
     AcpHarnessDriver, BoxFuture, ExternalProcessHarness, HarnessConfig, HarnessDriver,
     HarnessError, HarnessRegistry, HarnessStatus, InProcessStub,
@@ -130,11 +130,12 @@ pub fn start_engine(mut config: EngineConfig, keepalive_fd: Option<i32>) -> Resu
     harnesses.register(InProcessStub::new());
 
     let gateway = runtime.block_on(async {
-        let gateway = start_gateway_with_workspace(
+        let gateway = start_gateway_with_dirs(
             harnesses.clone(),
             config.provider,
             Some(password.clone()),
             config.workspace_root.clone(),
+            config.bin_dir.clone(),
         )
         .await?;
 

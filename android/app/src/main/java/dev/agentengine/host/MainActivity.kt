@@ -112,7 +112,6 @@ private const val PREFS_NAME = "agent_engine_prefs"
 private const val KEY_WORKSPACE_MODE = "workspace_mode"
 private const val KEY_MOUNTED_PATH = "mounted_path"
 private const val KEY_PROVIDER_URL = "provider_url"
-private const val KEY_API_KEY = "api_key"
 private const val KEY_MODEL_ID = "model_id"
 private const val KEY_PROXY_URL = "proxy_url"
 
@@ -258,6 +257,7 @@ fun AgentHostScreen(
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    val secretStore = remember { EncryptedSecretStore(prefs) }
     val nativeWorkspacesDir = remember {
         File(context.filesDir, "workspaces").apply { if (!exists()) mkdirs() }.absolutePath
     }
@@ -286,7 +286,7 @@ fun AgentHostScreen(
         mutableStateOf(prefs.getString(KEY_PROVIDER_URL, "https://api.openai.com/v1") ?: "")
     }
     var apiKey by remember {
-        mutableStateOf(prefs.getString(KEY_API_KEY, "") ?: "")
+        mutableStateOf(secretStore.loadApiKey())
     }
     var modelId by remember {
         mutableStateOf(prefs.getString(KEY_MODEL_ID, "gpt-4o") ?: "")
@@ -402,10 +402,10 @@ fun AgentHostScreen(
                         .putString(KEY_WORKSPACE_MODE, workspaceMode.name)
                         .putString(KEY_MOUNTED_PATH, mountedPath)
                         .putString(KEY_PROVIDER_URL, providerUrl)
-                        .putString(KEY_API_KEY, apiKey)
                         .putString(KEY_MODEL_ID, modelId)
                         .putString(KEY_PROXY_URL, proxyUrl)
                         .apply()
+                    secretStore.saveApiKey(apiKey)
 
                     val configJson = JSONObject().apply {
                         put("workspace_dir", activeWorkspace)
@@ -423,10 +423,10 @@ fun AgentHostScreen(
                 onSaveProviderPrefs = {
                     prefs.edit()
                         .putString(KEY_PROVIDER_URL, providerUrl)
-                        .putString(KEY_API_KEY, apiKey)
                         .putString(KEY_MODEL_ID, modelId)
                         .putString(KEY_PROXY_URL, proxyUrl)
                         .apply()
+                    secretStore.saveApiKey(apiKey)
                 }
             )
 
@@ -936,6 +936,27 @@ private fun ToolsTabContent(
     var searchError by remember { mutableStateOf<String?>(null) }
     var isSearching by remember { mutableStateOf(false) }
 
+    var binaries by remember { mutableStateOf<List<BinaryInfo>>(emptyList()) }
+    var binariesError by remember { mutableStateOf<String?>(null) }
+    var isLoadingBinaries by remember { mutableStateOf(false) }
+    var binaryName by remember { mutableStateOf("") }
+    var binaryUrl by remember { mutableStateOf("") }
+    var binarySha256 by remember { mutableStateOf("") }
+    var isInstallingBinary by remember { mutableStateOf(false) }
+    var installBinaryMessage by remember { mutableStateOf<String?>(null) }
+
+    fun refreshBinaries() {
+        val activeClient = client ?: return
+        isLoadingBinaries = true
+        binariesError = null
+        scope.launch {
+            activeClient.listBinaries()
+                .onSuccess { binaries = it }
+                .onFailure { binariesError = it.message ?: "Failed to load binaries" }
+            isLoadingBinaries = false
+        }
+    }
+
     fun refreshHealth() {
         val activeClient = client ?: return
         isLoadingHealth = true
@@ -967,11 +988,15 @@ private fun ToolsTabContent(
     LaunchedEffect(client) {
         if (client != null) {
             refreshHealth()
+            refreshBinaries()
         } else {
             health = null
             healthError = null
             harnessList = null
             harnessError = null
+            binaries = emptyList()
+            binariesError = null
+            installBinaryMessage = null
         }
     }
 
@@ -1415,7 +1440,184 @@ private fun ToolsTabContent(
             }
         }
 
+        // 4. Sidecar Binaries ($filesDir/bin) Card
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Sidecar Binaries (\$filesDir/bin)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    IconButton(
+                        onClick = { refreshBinaries() },
+                        enabled = client != null && !isLoadingBinaries
+                    ) {
+                        if (isLoadingBinaries) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh binaries")
+                        }
+                    }
+                }
+
+                if (binariesError != null) {
+                    Text(
+                        text = binariesError!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                if (binaries.isEmpty() && !isLoadingBinaries && binariesError == null) {
+                    Text(
+                        text = if (client == null) {
+                            "Start engine to inspect installed binaries."
+                        } else {
+                            "No sidecar binaries installed."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    binaries.forEach { bin ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = bin.name,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Text(
+                                        text = "${formatBytes(bin.sizeBytes)} • ${if (bin.executable) "exec" else "non-exec"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = if (bin.executable) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                if (bin.path.isNotBlank()) {
+                                    Text(
+                                        text = bin.path,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                OutlinedTextField(
+                    value = binaryName,
+                    onValueChange = { binaryName = it },
+                    label = { Text("Name") },
+                    placeholder = { Text("rg") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = binaryUrl,
+                    onValueChange = { binaryUrl = it },
+                    label = { Text("URL") },
+                    placeholder = { Text("https://...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = binarySha256,
+                    onValueChange = { binarySha256 = it },
+                    label = { Text("SHA-256 (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Button(
+                    onClick = {
+                        val activeClient = client ?: return@Button
+                        val trimmedName = binaryName.trim()
+                        val trimmedUrl = binaryUrl.trim()
+                        val trimmedSha = binarySha256.trim().ifBlank { null }
+                        isInstallingBinary = true
+                        binariesError = null
+                        installBinaryMessage = null
+                        scope.launch {
+                            activeClient.installBinary(
+                                name = trimmedName,
+                                url = trimmedUrl,
+                                sha256 = trimmedSha
+                            ).onSuccess {
+                                installBinaryMessage = "Installed $trimmedName"
+                                binaryName = ""
+                                binaryUrl = ""
+                                binarySha256 = ""
+                                refreshBinaries()
+                            }.onFailure {
+                                binariesError = it.message ?: "Failed to install binary"
+                            }
+                            isInstallingBinary = false
+                        }
+                    },
+                    enabled = client != null && !isInstallingBinary && binaryName.isNotBlank() && binaryUrl.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isInstallingBinary) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Install Binary")
+                }
+
+                if (installBinaryMessage != null) {
+                    Text(
+                        text = installBinaryMessage!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    return when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> "${bytes / 1024L} KB"
+        else -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
     }
 }
 

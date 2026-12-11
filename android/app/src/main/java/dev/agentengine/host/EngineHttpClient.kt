@@ -65,6 +65,13 @@ data class HarnessListResult(
     val rawJson: String
 )
 
+data class BinaryInfo(
+    val name: String,
+    val path: String,
+    val sizeBytes: Long,
+    val executable: Boolean
+)
+
 class EngineHttpClient(
     private val port: Int,
     private val password: String
@@ -284,6 +291,61 @@ class EngineHttpClient(
                 put("name", name)
             }.toString()
             request("POST", "/local/harnesses/active", payload)
+            Unit
+        }
+    }
+
+    suspend fun listBinaries(): Result<List<BinaryInfo>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = request("GET", "/local/binaries")
+            val trimmed = body.trim()
+            val array: JSONArray = if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else {
+                val json = JSONObject(trimmed)
+                val dataObj = json.optJSONObject("data") ?: json.optJSONObject("result") ?: json
+                dataObj.optJSONArray("binaries") ?: JSONArray()
+            }
+            buildList {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val name = item.optString("name", "")
+                    val path = item.optString("path", "")
+                    val sizeBytes = when {
+                        item.has("size_bytes") -> item.optLong("size_bytes", 0L)
+                        item.has("sizeBytes") -> item.optLong("sizeBytes", 0L)
+                        else -> item.optLong("size", 0L)
+                    }
+                    val executable = item.optBoolean("executable", false)
+                    if (name.isNotBlank() || path.isNotBlank()) {
+                        add(
+                            BinaryInfo(
+                                name = name.ifBlank { path.substringAfterLast('/') },
+                                path = path,
+                                sizeBytes = sizeBytes,
+                                executable = executable
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun installBinary(
+        name: String,
+        url: String,
+        sha256: String?
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("name", name)
+                put("url", url)
+                if (!sha256.isNullOrBlank()) {
+                    put("sha256", sha256.trim())
+                }
+            }.toString()
+            request("POST", "/local/binaries/install", payload)
             Unit
         }
     }

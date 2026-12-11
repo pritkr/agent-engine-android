@@ -1,10 +1,15 @@
-use harness_acp::{AcpConfig, AcpMessage, AcpToSseMapper, SseEvent};
+use harness_acp::{
+    read_acp_message, write_acp_message, AcpConfig, AcpMessage, AcpToSseMapper, SseEvent,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{broadcast, Mutex};
+use tokio::task::JoinHandle;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -56,6 +61,9 @@ pub trait HarnessDriver: Send + Sync {
     fn stop(&self) -> BoxFuture<'_, Result<(), HarnessError>>;
     fn upstream_base_url(&self) -> Option<String>;
     fn status(&self) -> BoxFuture<'_, HarnessStatus>;
+    fn as_acp(&self) -> Option<&AcpHarnessDriver> {
+        None
+    }
 }
 
 /// In-process stub driver used for testing and standalone control-plane mode
@@ -216,16 +224,29 @@ impl HarnessDriver for ExternalProcessHarness {
 pub struct AcpHarnessDriver {
     config: AcpConfig,
     child: Mutex<Option<Child>>,
-    mapper: Mutex<AcpToSseMapper>,
+    stdin: Mutex<Option<ChildStdin>>,
+    reader_task: Mutex<Option<JoinHandle<()>>>,
+    stderr_task: Mutex<Option<JoinHandle<()>>>,
+    mapper: Arc<Mutex<AcpToSseMapper>>,
+    sse_tx: broadcast::Sender<String>,
+    next_rpc_id: AtomicI64,
+    next_session_seq: AtomicU64,
 }
 
 impl AcpHarnessDriver {
     /// Creates a new [`AcpHarnessDriver`] from the given [`AcpConfig`].
     pub fn new(config: AcpConfig) -> Arc<Self> {
+        let (sse_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             config,
             child: Mutex::new(None),
-            mapper: Mutex::new(AcpToSseMapper::new("default", "msg-0")),
+            stdin: Mutex::new(None),
+            reader_task: Mutex::new(None),
+            stderr_task: Mutex::new(None),
+            mapper: Arc::new(Mutex::new(AcpToSseMapper::new("default", "msg-0"))),
+            sse_tx,
+            next_rpc_id: AtomicI64::new(1),
+            next_session_seq: AtomicU64::new(1),
         })
     }
 
@@ -237,6 +258,44 @@ impl AcpHarnessDriver {
     /// Returns the proxy base URL if this driver exposes one (none for stdio ACP).
     pub fn proxy_base_url(&self) -> Option<String> {
         None
+    }
+
+    /// Subscribes to mapped OpenCode-compatible [`SseEvent`] JSON strings.
+    pub fn subscribe_sse(&self) -> broadcast::Receiver<String> {
+        self.sse_tx.subscribe()
+    }
+
+    /// Creates a new logical ACP session and binds the SSE mapper to it.
+    pub async fn create_session(&self) -> Result<String, HarnessError> {
+        let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("ses-{seq}");
+        *self.mapper.lock().await = AcpToSseMapper::new(&session_id, "msg-0");
+        Ok(session_id)
+    }
+
+    /// Sends a JSON-RPC `session/prompt` request to the ACP child process `stdin`.
+    pub async fn send_prompt(&self, session_id: &str, text: &str) -> Result<String, HarnessError> {
+        let mut stdin_guard = self.stdin.lock().await;
+        let stdin = stdin_guard
+            .as_mut()
+            .ok_or_else(|| HarnessError("ACP process is not running".to_string()))?;
+
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let message_id = format!("msg-{rpc_id}");
+        *self.mapper.lock().await = AcpToSseMapper::new(session_id, &message_id);
+
+        let req = AcpMessage::request(
+            rpc_id,
+            "session/prompt",
+            Some(serde_json::json!({
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": text }],
+            })),
+        );
+        write_acp_message(stdin, &req)
+            .await
+            .map_err(|e| HarnessError(format!("failed to write ACP prompt: {e}")))?;
+        Ok(message_id)
     }
 
     /// Resets the internal [`AcpToSseMapper`] for a new assistant message turn.
@@ -270,10 +329,70 @@ impl HarnessDriver for AcpHarnessDriver {
                 *guard = None;
             }
 
-            let child = self
+            if let Some(handle) = self.reader_task.lock().await.take() {
+                handle.abort();
+            }
+            if let Some(handle) = self.stderr_task.lock().await.take() {
+                handle.abort();
+            }
+
+            let mut child = self
                 .config
                 .spawn()
                 .map_err(|e| HarnessError(format!("failed to spawn ACP harness: {e}")))?;
+
+            let child_stdin = child.stdin.take();
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
+
+            *self.stdin.lock().await = child_stdin;
+
+            if let Some(stdout) = child_stdout {
+                let mapper = self.mapper.clone();
+                let sse_tx = self.sse_tx.clone();
+                let handle = tokio::spawn(async move {
+                    let mut reader = BufReader::new(stdout);
+                    loop {
+                        match read_acp_message(&mut reader).await {
+                            Ok(Some(msg)) => {
+                                let events = mapper.lock().await.map_message(&msg);
+                                for ev in events {
+                                    if let Ok(json_str) = serde_json::to_string(&ev) {
+                                        let _ = sse_tx.send(json_str);
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                tracing::debug!("ACP stdout reached EOF");
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "error reading ACP message from stdout");
+                                break;
+                            }
+                        }
+                    }
+                });
+                *self.reader_task.lock().await = Some(handle);
+            }
+
+            if let Some(stderr) = child_stderr {
+                let handle = tokio::spawn(async move {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            tracing::debug!(acp_stderr = %trimmed, "ACP stderr");
+                        }
+                        line.clear();
+                    }
+                });
+                *self.stderr_task.lock().await = Some(handle);
+            }
 
             tracing::info!(
                 pid = child.id(),
@@ -288,11 +407,18 @@ impl HarnessDriver for AcpHarnessDriver {
 
     fn stop(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async {
+            *self.stdin.lock().await = None;
             let mut guard = self.child.lock().await;
             if let Some(mut child) = guard.take() {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 tracing::info!("stopped ACP harness process");
+            }
+            if let Some(handle) = self.reader_task.lock().await.take() {
+                handle.abort();
+            }
+            if let Some(handle) = self.stderr_task.lock().await.take() {
+                handle.abort();
             }
             Ok(())
         })
@@ -320,6 +446,10 @@ impl HarnessDriver for AcpHarnessDriver {
                 HarnessStatus::Stopped
             }
         })
+    }
+
+    fn as_acp(&self) -> Option<&AcpHarnessDriver> {
+        Some(self)
     }
 }
 
@@ -484,6 +614,38 @@ mod tests {
 
         driver.stop().await.expect("stop sleep process");
         assert_eq!(driver.status().await, HarnessStatus::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_harness_driver_streams_live_mock_acp_to_sse() {
+        let script = r#"IFS= read -r _req && printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from mock acp"}}}}'"#;
+        let cfg = AcpConfig::new("sh").with_args(["-c", script]);
+        let driver = AcpHarnessDriver::new(cfg);
+
+        let mut rx = driver.subscribe_sse();
+        driver.start().await.expect("start mock acp process");
+
+        let sid = driver.create_session().await.expect("create session");
+        let _msg_id = driver
+            .send_prompt(&sid, "hello")
+            .await
+            .expect("send prompt to stdin");
+
+        let raw_event = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timed out waiting for SSE event")
+            .expect("broadcast channel should yield event");
+
+        let sse: SseEvent = serde_json::from_str(&raw_event).expect("parse SseEvent JSON");
+        assert_eq!(sse.event, "message.part.updated");
+        assert_eq!(
+            sse.data["properties"]["part"]["text"],
+            "hello from mock acp"
+        );
+        assert_eq!(sse.data["properties"]["part"]["sessionID"], sid);
+
+        driver.stop().await.expect("stop mock acp process");
     }
 
     #[tokio::test]
